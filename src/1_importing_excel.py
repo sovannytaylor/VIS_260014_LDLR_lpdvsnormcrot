@@ -1,170 +1,261 @@
-import os
-import matplotlib.pyplot as plt
-import math
 import pandas as pd
-import seaborn as sns
-from loguru import logger
+import numpy as np
+import matplotlib.pyplot as plt
+import os
 
-logger.info('Import ok')
+# -----------------------------
+# Paths
+# -----------------------------
+output_dir = "barplots_png"
+os.makedirs(output_dir, exist_ok=True)
 
-input_folder = 'raw_data'
-output_folder = 'python_results/excel_clean_up/'
-plotting_folder = 'python_results/plotting'
+# -----------------------------
+# Read in
+# -----------------------------
+df = pd.read_csv("26014_CONCAT_CSV.csv")
+df.columns = df.columns.str.strip()
 
-if not os.path.exists(output_folder):
-    os.mkdir(output_folder)
+# -----------------------------
+# Identify numeric parameter columns (helper)
+# -----------------------------
+META = {"concentration", "media", "round", "minutes", "well", "rep"}
 
-if not os.path.exists(plotting_folder):
-    os.mkdir(plotting_folder)
+numeric_cols = []
+for c in df.columns:
+    if c in META:
+        continue
+    s = pd.to_numeric(df[c], errors="coerce")
+    if s.notna().sum() > 0:
+        numeric_cols.append(c)
 
-# List all Excel files in the folder (assuming only one Excel file)
-input_files = [f for f in os.listdir(input_folder) if f.endswith('.xlsx')]
+print("Numeric parameter columns found:")
+for c in numeric_cols:
+    print(" -", c)
 
-input_file = input_files[0]  # Get the only Excel file name
-file_path = os.path.join(input_folder, input_file)  # Construct the full path
+# -----------------------------
+# Choose what to plot (ONLY these)
+# -----------------------------
+PARAMS_TO_PLOT = [
+    "uptake_percent",
+    "mean_ssc_gate",
+    "median_ssc_gate",
+    "90thpercentile_ssc_gate",
+]
 
-# Load all sheets from the selected Excel file into a dictionary of DataFrames because I put each experiment on a different sheet 
-sheets_dict = pd.read_excel(file_path, sheet_name=None)
+# Safety check
+missing = [p for p in PARAMS_TO_PLOT if p not in df.columns]
+if missing:
+    raise ValueError(f"These PARAMS_TO_PLOT are not in the CSV columns: {missing}")
 
-# Add a column to each dataframe that indicates the sheet name/ replicate
-for sheet_name, df in sheets_dict.items():
-    df['Sheet'] = sheet_name 
+print("\nWill plot ONLY:")
+for c in PARAMS_TO_PLOT:
+    print(" -", c)
 
-logger.info('Sheet added as a column')
+# -----------------------------
+# Clean types
+# -----------------------------
+df["concentration"] = df["concentration"].astype(str).str.strip()
+df["media"] = df["media"].astype(str).str.strip()
+df["round"] = df["round"].astype(str).str.strip()
+df["rep"] = df["rep"].astype(str).str.strip()
+df["minutes"] = pd.to_numeric(df["minutes"], errors="coerce")
 
-# Merge it into a new dataframe 
-merged_df = pd.concat(sheets_dict.values(), ignore_index=True)
+# Force exact "unstained"
+df["concentration"] = df["concentration"].apply(
+    lambda x: "unstained" if x.lower() == "unstained" else x
+)
 
-# Define file name
-output_file = 'merged_data.xlsx'
+# Rep color mapping
+REP_COLOR_MAP = {
+    "1.0": "black",
+    "2.0": "gray"
+}
 
-# Combine the folder and file name to create the full path
-output_path = os.path.join(output_folder, output_file)
+# -----------------------------
+# Order minutes and concentrations
+# -----------------------------
+minutes_order = sorted(df["minutes"].dropna().unique().tolist())
 
-# Save the DataFrame to the specified path
-merged_df.to_excel(output_path, index=False)
+conc_unique = df["concentration"].dropna().unique().tolist()
+conc_unique = (
+    ["unstained"] + [c for c in conc_unique if c != "unstained"]
+    if "unstained" in conc_unique
+    else conc_unique
+)
 
-logger.info('Excel merged and imported successfully')
+def _is_float(x):
+    try:
+        float(x)
+        return True
+    except:
+        return False
 
+numeric_concs = [c for c in conc_unique if c != "unstained" and _is_float(c)]
+other_concs = [c for c in conc_unique if c not in (["unstained"] + numeric_concs)]
+numeric_concs = sorted(numeric_concs, key=lambda x: float(x))
 
+conc_order = (
+    (["unstained"] if "unstained" in conc_unique else [])
+    + numeric_concs
+    + other_concs
+)
 
+# -----------------------------
+# Media + layout
+# -----------------------------
+media_levels = df["media"].dropna().unique().tolist()
 
-# -------------- Make a heatmap --------------
-# Using merged_df as input dataframe
-# Step 1: Average replicates
-merged_avg = merged_df.groupby(
-    ["Peptide ", "Concentration (nM)", "Media "], as_index=False
-)["intensity"].mean()
+n_conc = len(conc_order)
+n_media = len(media_levels)
 
-# Step 2: Get unique peptides
-peptides = merged_avg["Peptide "].unique()
+gap_between_minutes = 1.8
+bar_group_width = 0.8
+bar_width = bar_group_width / max(n_media, 1)
 
-# Step 3: Create subplots (each row = peptide, 2 heatmaps side by side)
-fig, axes = plt.subplots(len(peptides), 2, figsize=(12, 3 * len(peptides)), sharey=True)
+def base_x(minute, conc):
+    mi = minutes_order.index(minute)
+    ci = conc_order.index(conc)
+    return mi * (n_conc + gap_between_minutes) + ci
 
-# Ensure axes is always a 2D array
-if len(peptides) == 1:
-    axes = [axes]
+def media_offset(media):
+    j = media_levels.index(media)
+    return (j - (n_media - 1) / 2) * bar_width
 
-for i, pep in enumerate(peptides):
-    for j, media in enumerate(["normal", "lipodepleted"]):
-        ax = axes[i][j]
+# -----------------------------
+# Plotting
+# -----------------------------
+for rnd in df["round"].dropna().unique().tolist():
+    dfr = df[df["round"] == rnd].copy()
 
-        # Filter data for peptide + media
-        data = merged_avg[(merged_avg["Peptide "] == pep) & (merged_avg["Media "] == media)]
+    for param in PARAMS_TO_PLOT:
+        dfr[param] = pd.to_numeric(dfr[param], errors="coerce")
 
-        if data.empty:
-            ax.set_visible(False)
-            continue
+        # Summary stats
+        g = (
+            dfr.dropna(subset=["minutes", "concentration", "media", param])
+            .groupby(["minutes", "concentration", "media"])[param]
+            .agg(mean="mean", std="std", n="count")
+            .reset_index()
+        )
+        g["sem"] = g["std"] / np.sqrt(g["n"].clip(lower=1))
 
-        # Pivot to make heatmap
-        pivot = data.pivot_table(
-            index="Concentration (nM)", columns="Peptide ", values="intensity"
+        plt.figure(figsize=(13, 5))
+
+        # Bars
+        for media in media_levels:
+            gm = g[g["media"] == media]
+            xs, means, sems = [], [], []
+
+            for m in minutes_order:
+                for c in conc_order:
+                    row = gm[
+                        (gm["minutes"] == m)
+                        & (gm["concentration"] == c)
+                    ]
+                    if row.empty:
+                        continue
+                    xs.append(base_x(m, c) + media_offset(media))
+                    means.append(row["mean"].iloc[0])
+                    sems.append(row["sem"].iloc[0])
+
+            if xs:
+                plt.bar(
+                    xs,
+                    means,
+                    width=bar_width,
+                    yerr=sems,
+                    capsize=2,
+                    alpha=0.7,
+                    label=str(media),
+                )
+
+        # Rep dots (black = rep1, gray = rep2)
+        rng = np.random.default_rng(0)
+
+        for media in media_levels:
+            dm = dfr[dfr["media"] == media].dropna(
+                subset=["minutes", "concentration", param, "rep"]
+            )
+
+            for _, row in dm.iterrows():
+                m = row["minutes"]
+                c = row["concentration"]
+                rep = row["rep"]
+
+                if (
+                    pd.isna(m)
+                    or m not in minutes_order
+                    or c not in conc_order
+                ):
+                    continue
+
+                x0 = base_x(m, c) + media_offset(media)
+                jitter = rng.uniform(-bar_width * 0.25, bar_width * 0.25)
+
+                color = REP_COLOR_MAP.get(rep, "gray")
+
+                plt.scatter(
+                    x0 + jitter,
+                    row[param],
+                    s=30,
+                    color=color,
+                    edgecolor="black",
+                    linewidth=0.5,
+                    zorder=3,
+                )
+
+        # X axis formatting
+        minute_centers = [
+            mi * (n_conc + gap_between_minutes) + (n_conc - 1) / 2
+            for mi in range(len(minutes_order))
+        ]
+
+        plt.xticks(
+            minute_centers,
+            [f"{int(m)} min" for m in minutes_order],
+        )
+        plt.xlabel("Minutes (concentrations grouped within each minute)")
+        plt.ylabel(param)
+        plt.title(f"{param} | Round {rnd}")
+
+        # Vertical separators
+        for mi in range(1, len(minutes_order)):
+            boundary = mi * (n_conc + gap_between_minutes) - (
+                gap_between_minutes / 2
+            )
+            plt.axvline(boundary, linewidth=1)
+
+        # Concentration labels under each block
+        ymin, ymax = plt.ylim()
+        ytext = ymin - 0.10 * (ymax - ymin)
+
+        for mi, m in enumerate(minutes_order):
+            base = mi * (n_conc + gap_between_minutes)
+            for ci, c in enumerate(conc_order):
+                plt.text(
+                    base + ci,
+                    ytext,
+                    str(c),
+                    rotation=90,
+                    va="top",
+                    ha="center",
+                    fontsize=8,
+                )
+
+        plt.tight_layout()
+        plt.legend(
+            title="media",
+            frameon=False,
+            ncol=min(4, len(media_levels)),
         )
 
-        # Plot heatmap
-        sns.heatmap(pivot, ax=ax, cmap="viridis", cbar=True)
-        ax.set_title(f"{pep} - {media}")
-        ax.set_ylabel("Concentration (nM)")
-        ax.set_xlabel("Peptide ")
+        # Save
+        safe_param = param.replace(" ", "_").replace("/", "_")
+        filename = f"{safe_param}_Round_{rnd}.png"
 
-plt.tight_layout()
-plt.show()
-
-# -------------- Make a barplot --------------
-
-# Step 1: Average replicates
-merged_avg = merged_df.groupby(
-    ["Peptide ", "Concentration (nM)", "Media "], as_index=False
-)["intensity"].mean()
-
-# Step 2: Get unique peptides
-peptides = merged_avg["Peptide "].unique()
-
-# Step 3: Create subplots in 2x2 grid (adjust automatically if more peptides)
-rows = math.ceil(len(peptides) / 2)
-fig, axes = plt.subplots(rows, 2, figsize=(12, 4 * rows), sharex=True)
-axes = axes.flatten()
-
-for i, pep in enumerate(peptides):
-    ax = axes[i]
-    data = merged_avg[merged_avg["Peptide "] == pep]
-
-    sns.barplot(
-        data=data,
-        x="Concentration (nM)",
-        y="intensity",
-        hue="Media ",
-        ax=ax,
-        errorbar="sd"
-    )
-
-    ax.set_title(f"{pep}")
-    ax.set_ylabel("Average Intensity")
-    ax.set_xlabel("Concentration (nM)")
-
-# Hide any unused subplots
-for j in range(len(peptides), len(axes)):
-    fig.delaxes(axes[j])
-
-plt.tight_layout()
-plt.savefig(os.path.join(plotting_folder, "2583_LPDvsnorm_HTS_barplot.png"), dpi=300)
-plt.show()
-plt.close()
-
-
-# -------------- Make a boxplot --------------
-# Step 1: Get unique peptides
-peptides = merged_df["Peptide "].unique()
-
-# Step 2: Create subplots in 2x2 grid
-rows = math.ceil(len(peptides) / 2)
-fig, axes = plt.subplots(rows, 2, figsize=(12, 4 * rows), sharex=True)
-axes = axes.flatten()
-
-for i, pep in enumerate(peptides):
-    ax = axes[i]
-    data = merged_df[merged_df["Peptide "] == pep]
-
-    sns.boxplot(
-        data=data,
-        x="Concentration (nM)",
-        y="intensity",
-        hue="Media ",
-        hue_order=["lipodepleted", "normal"],  # set order explicitly
-        ax=ax,
-        palette="Set2"
-    )
-
-    ax.set_title(f"{pep}")
-    ax.set_ylabel("Intensity")
-    ax.set_xlabel("Concentration (nM)")
-
-# Hide any unused subplots
-for j in range(len(peptides), len(axes)):
-    fig.delaxes(axes[j])
-
-plt.tight_layout()
-plt.savefig(os.path.join(plotting_folder, "2583_LPDvsnorm_HTS_boxplot.png"), dpi=300)
-plt.show()
-plt.close()
+        plt.savefig(
+            os.path.join(output_dir, filename),
+            dpi=300,
+            bbox_inches="tight",
+        )
+ 
