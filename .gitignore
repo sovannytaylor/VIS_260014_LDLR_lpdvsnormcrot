@@ -16,3 +16,4 @@ python_results/
 barplots_png/
 26014_CONCAT_CSV.csv
 barplots_png_prelim/
+log2fc_plots/
