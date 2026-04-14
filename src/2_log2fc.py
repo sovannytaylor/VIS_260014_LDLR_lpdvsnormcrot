@@ -2,6 +2,8 @@ import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 import os
+from scipy.stats import ttest_1samp
+from statsmodels.stats.multitest import multipletests
 
 # -----------------------------
 # Paths
@@ -348,6 +350,45 @@ for param in PARAMS_TO_PLOT:
         rep_fc.groupby(["minutes", "concentration", "comparison_media", "round"])["log2fc"]
               .mean()
               .reset_index(name="round_mean")
+    )
+
+        # Collect p-values
+    stats_rows = []
+
+    for (m, c, media), subdf in round_g.groupby(["minutes", "concentration", "comparison_media"]):
+        values = subdf["round_mean"].dropna().values
+
+        if len(values) < 2:
+            continue  # not enough rounds
+
+        tstat, pval = ttest_1samp(values, 0)
+
+        stats_rows.append({
+            "minutes": m,
+            "concentration": c,
+            "media": media,
+            "n_rounds": len(values),
+            "mean_log2fc": np.mean(values),
+            "pval": pval
+        })
+
+    stats_df = pd.DataFrame(stats_rows)
+
+    # -----------------------------
+    # Multiple testing correction
+    # -----------------------------
+    reject, pvals_corrected, _, _ = multipletests(
+        stats_df["pval"],
+        method="fdr_bh"
+    )
+
+    stats_df["padj"] = pvals_corrected
+    stats_df["significant"] = reject
+
+    # Save
+    stats_df.to_csv(
+        os.path.join(table_dir, f"{safe_param}_log2fc_stats.csv"),
+        index=False
     )
 
     # summary across rounds
