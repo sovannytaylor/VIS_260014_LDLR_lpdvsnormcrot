@@ -90,13 +90,12 @@ conc_order = (
 # Media
 # -----------------------------
 media_levels = df["media"].dropna().unique().tolist()
+media_lookup = {str(m).strip().upper(): m for m in media_levels}
 
-# Normalize NORM naming
-media_levels_upper = [str(m).strip().upper() for m in media_levels]
-if "NORM" not in media_levels_upper:
+if "NORM" not in media_lookup:
     raise ValueError("Could not find a media level called 'NORM'.")
 
-# Keep non-NORM media only for log2FC plotting
+norm_label = media_lookup["NORM"]
 comparison_media = [m for m in media_levels if str(m).strip().upper() != "NORM"]
 
 if len(comparison_media) == 0:
@@ -154,6 +153,18 @@ def format_x_axis():
                 fontsize=8,
             )
 
+def get_star(p):
+    if pd.isna(p):
+        return ""
+    elif p < 0.001:
+        return "***"
+    elif p < 0.01:
+        return "**"
+    elif p < 0.05:
+        return "*"
+    else:
+        return ""
+
 # -----------------------------
 # Colors
 # -----------------------------
@@ -180,7 +191,7 @@ ROUND_COLOR_MAP = {
 def compute_rep_level_log2fc(df_in, param):
     """
     Returns rep-level log2FC values:
-    log2( comparison_media / NORM )
+    log2(comparison_media / NORM)
     matched within round, minutes, concentration, rep
     """
     d0 = df_in.dropna(subset=["round", "minutes", "concentration", "media", "rep", param]).copy()
@@ -192,7 +203,7 @@ def compute_rep_level_log2fc(df_in, param):
           .reset_index(name="value")
     )
 
-    # pivot media wide so NORM and comparison media are in separate columns
+    # pivot media wide
     wide = (
         rep_means.pivot_table(
             index=["round", "minutes", "concentration", "rep"],
@@ -203,14 +214,13 @@ def compute_rep_level_log2fc(df_in, param):
         .reset_index()
     )
 
-    out = []
-
-    # Find the actual NORM column name in case capitalization differs
+    # Find actual NORM column
     norm_cols = [c for c in wide.columns if str(c).strip().upper() == "NORM"]
     if len(norm_cols) != 1:
         raise ValueError(f"Expected exactly one NORM column after pivot, got: {norm_cols}")
     norm_col = norm_cols[0]
 
+    out = []
     for media in comparison_media:
         if media not in wide.columns:
             print(f"Warning: media '{media}' not present after pivot for param '{param}'. Skipping.")
@@ -219,7 +229,6 @@ def compute_rep_level_log2fc(df_in, param):
         tmp = wide[["round", "minutes", "concentration", "rep", norm_col, media]].copy()
         tmp = tmp.rename(columns={norm_col: "norm_value", media: "media_value"})
 
-        # avoid invalid logs
         tmp["log2fc"] = np.where(
             (tmp["norm_value"] > 0) & (tmp["media_value"] > 0),
             np.log2(tmp["media_value"] / tmp["norm_value"]),
@@ -228,7 +237,6 @@ def compute_rep_level_log2fc(df_in, param):
 
         tmp["comparison_media"] = media
         tmp["parameter"] = param
-
         out.append(tmp)
 
     if len(out) == 0:
@@ -238,19 +246,19 @@ def compute_rep_level_log2fc(df_in, param):
             "comparison_media", "parameter"
         ])
 
-    out_df = pd.concat(out, ignore_index=True)
-    return out_df
+    return pd.concat(out, ignore_index=True)
 
 # -----------------------------
-# Main loop per parameter
+# Main loop
 # -----------------------------
 for param in PARAMS_TO_PLOT:
     print(f"\nProcessing {param}...")
 
     rep_fc = compute_rep_level_log2fc(df, param)
 
-    # Save rep-level table
     safe_param = param.replace(" ", "_").replace("/", "_")
+
+    # Save rep-level table
     rep_fc.to_csv(
         os.path.join(table_dir, f"{safe_param}_rep_level_log2fc.csv"),
         index=False
@@ -262,19 +270,19 @@ for param in PARAMS_TO_PLOT:
     for rnd in sorted(rep_fc["round"].dropna().unique().tolist()):
         dfr = rep_fc[rep_fc["round"] == rnd].copy()
 
-        # summarize across reps within the round
-        g = (
+        # summarize across reps within round
+        g_round = (
             dfr.groupby(["minutes", "concentration", "comparison_media"])["log2fc"]
                .agg(mean="mean", std="std", n="count")
                .reset_index()
         )
-        g["sem"] = g["std"] / np.sqrt(g["n"].clip(lower=1))
+        g_round["sem"] = g_round["std"] / np.sqrt(g_round["n"].clip(lower=1))
 
         plt.figure(figsize=(13, 5))
 
         # Bars
         for media in comparison_media:
-            gm = g[g["comparison_media"] == media]
+            gm = g_round[g_round["comparison_media"] == media]
             xs, means, sems = [], [], []
 
             for m in minutes_order:
@@ -352,45 +360,6 @@ for param in PARAMS_TO_PLOT:
               .reset_index(name="round_mean")
     )
 
-        # Collect p-values
-    stats_rows = []
-
-    for (m, c, media), subdf in round_g.groupby(["minutes", "concentration", "comparison_media"]):
-        values = subdf["round_mean"].dropna().values
-
-        if len(values) < 2:
-            continue  # not enough rounds
-
-        tstat, pval = ttest_1samp(values, 0)
-
-        stats_rows.append({
-            "minutes": m,
-            "concentration": c,
-            "media": media,
-            "n_rounds": len(values),
-            "mean_log2fc": np.mean(values),
-            "pval": pval
-        })
-
-    stats_df = pd.DataFrame(stats_rows)
-
-    # -----------------------------
-    # Multiple testing correction
-    # -----------------------------
-    reject, pvals_corrected, _, _ = multipletests(
-        stats_df["pval"],
-        method="fdr_bh"
-    )
-
-    stats_df["padj"] = pvals_corrected
-    stats_df["significant"] = reject
-
-    # Save
-    stats_df.to_csv(
-        os.path.join(table_dir, f"{safe_param}_log2fc_stats.csv"),
-        index=False
-    )
-
     # summary across rounds
     g = (
         round_g.groupby(["minutes", "concentration", "comparison_media"])["round_mean"]
@@ -399,18 +368,67 @@ for param in PARAMS_TO_PLOT:
     )
     g["sem"] = g["std"] / np.sqrt(g["n"].clip(lower=1))
 
-    # save round-level table
+    # save tables
     round_g.to_csv(
         os.path.join(table_dir, f"{safe_param}_round_means_log2fc.csv"),
         index=False
     )
-
-    # save summary table
     g.to_csv(
         os.path.join(table_dir, f"{safe_param}_summary_log2fc.csv"),
         index=False
     )
 
+    # -----------------------------
+    # Stats: one-sample t-test vs 0 on round means
+    # -----------------------------
+    stats_rows = []
+
+    for (m, c, media), subdf in round_g.groupby(["minutes", "concentration", "comparison_media"]):
+        values = subdf["round_mean"].dropna().values
+
+        if len(values) < 2:
+            stats_rows.append({
+                "minutes": m,
+                "concentration": c,
+                "comparison_media": media,
+                "n_rounds": len(values),
+                "mean_log2fc": np.mean(values) if len(values) > 0 else np.nan,
+                "pval": np.nan,
+            })
+            continue
+
+        tstat, pval = ttest_1samp(values, 0)
+
+        stats_rows.append({
+            "minutes": m,
+            "concentration": c,
+            "comparison_media": media,
+            "n_rounds": len(values),
+            "mean_log2fc": np.mean(values),
+            "pval": pval,
+        })
+
+    stats_df = pd.DataFrame(stats_rows)
+    stats_df["padj"] = np.nan
+    stats_df["significant"] = False
+
+    valid_mask = stats_df["pval"].notna()
+    if valid_mask.sum() > 0:
+        reject, pvals_corrected, _, _ = multipletests(
+            stats_df.loc[valid_mask, "pval"],
+            method="fdr_bh"
+        )
+        stats_df.loc[valid_mask, "padj"] = pvals_corrected
+        stats_df.loc[valid_mask, "significant"] = reject
+
+    stats_df.to_csv(
+        os.path.join(table_dir, f"{safe_param}_log2fc_stats.csv"),
+        index=False
+    )
+
+    # -----------------------------
+    # Plot round-averaged bars
+    # -----------------------------
     plt.figure(figsize=(13, 5))
 
     # Bars
@@ -469,6 +487,59 @@ for param in PARAMS_TO_PLOT:
             )
 
     plt.axhline(0, linestyle="--", linewidth=1)
+
+    # -----------------------------
+    # Add significance stars
+    # -----------------------------
+    ymin, ymax = plt.ylim()
+    yrange = ymax - ymin if ymax > ymin else 1
+
+    for _, row in stats_df.iterrows():
+        m = row["minutes"]
+        c = row["concentration"]
+        media = row["comparison_media"]
+        padj = row["padj"]
+
+        if pd.isna(m) or m not in minutes_order or c not in conc_order:
+            continue
+
+        star = get_star(padj)
+        if star == "":
+            continue
+
+        bar_row = g[
+            (g["minutes"] == m) &
+            (g["concentration"] == c) &
+            (g["comparison_media"] == media)
+        ]
+
+        if bar_row.empty:
+            continue
+
+        mean_val = bar_row["mean"].iloc[0]
+        sem_val = bar_row["sem"].iloc[0]
+        if pd.isna(sem_val):
+            sem_val = 0
+
+        x = base_x(m, c) + media_offset(media)
+
+        if mean_val >= 0:
+            y = mean_val + sem_val + 0.04 * yrange
+            va = "bottom"
+        else:
+            y = mean_val - sem_val - 0.04 * yrange
+            va = "top"
+
+        plt.text(
+            x,
+            y,
+            star,
+            ha="center",
+            va=va,
+            fontsize=12,
+            fontweight="bold",
+        )
+
     format_x_axis()
     plt.ylabel(f"log2FC vs NORM ({param})")
     plt.title(f"{param} | log2FC vs NORM | Averaged Across Rounds")
